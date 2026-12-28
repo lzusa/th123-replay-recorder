@@ -6,108 +6,143 @@ A Python service that automatically records replays from spectatable Touhou 12.3
 
 This tool connects to the Touhou 12.3 online server, discovers spectatable games, and automatically records match replays to `.rep` files. It supports parallel recording of multiple games simultaneously.
 
-## Protocol Reference
+The recorder follows the SokuLobbies spectator core and replay archive at revision
+`b390454`. It connects directly to IPv4 hosts listed by Konni and writes standalone
+files. It does not serve other spectators, follow relay redirects or manage the
+lobby's private ZIP archives.
 
-This implementation is based on:
-- [Touhou 12.3 Protocol Documentation](https://github.com/delthas/touhou-protocol-docs) by delthas
-- [非想天则REP文件结构解析](https://rinkastone.com/2022/01/10/archives/109) by Rinkastone (石塔)
+**Only complete matches are saved.** A capture needs both decks, an announced
+end and every input pair from frame 1 through that end. A timeout before completion,
+a missing frame or conflicting input leaves no replay. Older versions filled gaps
+with zero inputs, which could change the outcome during playback.
 
-### Key Protocol Details
+## Installation
 
-The Touhou 12.3 network protocol uses UDP datagrams with a tree topology:
-- **Host**: The game creator
-- **Client**: The player who joins the host
-- **Spectators**: Observers connected to the tree (max 4 children per spectator node)
+```bash
+# Clone or download the script
+git clone git@github.com:lzusa/th123-replay-recorder.git
+cd th123-replay-recorder
 
-### Packet Types
-
-| Packet | Value | Description |
-|--------|-------|-------------|
-| HELLO | 0x01 | Initial handshake |
-| PUNCH | 0x02 | UDP hole punching |
-| OLLEH | 0x03 | Connection accepted |
-| CHAIN | 0x04 | Tree maintenance |
-| INIT_REQUEST | 0x05 | Session initialization |
-| INIT_SUCCESS | 0x06 | Session accepted |
-| INIT_ERROR | 0x07 | Session rejected |
-| REDIRECT | 0x08 | Redirect to child node |
-| QUIT | 0x0B | Session termination |
-| HOST_GAME | 0x0D | Game data from host |
-| CLIENT_GAME | 0x0E | Game data from client/spectator |
-
-### Game Packet Sub-types
-
-| Sub-type | Value | Description |
-|----------|-------|-------------|
-| GAME_LOADED | 0x01 | Scene loaded notification |
-| GAME_LOADED_ACK | 0x02 | Scene load acknowledgment |
-| GAME_INPUT | 0x03 | Player inputs |
-| GAME_MATCH | 0x04 | Match configuration |
-| GAME_MATCH_ACK | 0x05 | Match config acknowledgment |
-| GAME_MATCH_REQUEST | 0x08 | Request match config |
-| GAME_REPLAY | 0x09 | Replay data (compressed) |
-| GAME_REPLAY_REQUEST | 0x0B | Request replay data |
-
-## Replay File Format (.rep)
-
-The `.rep` file format follows the official Hisoutensoku 1.10 client format. This section is based on reverse engineering work by the community.
-
-### Header Structure (0x00 - 0x78)
-
-```
-Offset  Size    Description
-------  ----    -----------
-0x00    2       Version marker (0xD2 0x00 for 1.10)
-0x02    4       Unknown/Reserved (0x0004 may be a random seed related to Reisen/Yuyuko bullets)
-0x06    2       Unknown (0x03 0x09)
-0x08    1       Mode marker (0x06 for PvP network)
-0x09    5       Unknown/Reserved (observed as 00 00 01 03 00)
-0x0E    50      Host player data block (1P)
-0x40    50      Client player data block (2P)
-0x72    1       Unknown (observed as 0x03)
-0x73    1       Stage ID
-0x74    1       Music ID
-0x75    4       Random seed (uint32 LE)
-0x79    4       Game input count (uint32 LE) - determines replay duration
+# No additional dependencies required (uses only Python standard library)
 ```
 
-### Player Data Block Structure (50 bytes)
+## Usage
 
+### Basic Usage
+
+```bash
+# Run continuously, recording all spectatable games
+python replay_recorder.py
+
+# Run once and exit
+python replay_recorder.py --once
+
+# Specify output directory
+python replay_recorder.py --output /path/to/replays
+
+# Adjust poll interval (seconds between server checks)
+python replay_recorder.py --poll 60
+
+# Limit concurrent connections
+python replay_recorder.py --workers 5
 ```
-Offset  Size    Description
-------  ----    -----------
-0x00    1       Character ID (0x00-0x13, see table below)
-0x01    1       Skin/Palette ID (0x00-0x07 normal, 0x08+ special colors)
-0x02    4       Deck card count (uint32 LE, usually 0x14 = 20 cards)
-0x06    40      Deck cards (20 x uint16 LE, card IDs)
-0x2E    1       Side marker (0x00=host/1P, 0x01=client/2P)
-0x2F    1       Unknown (observed as 0x01)
-0x30    1       Disabled simultaneous buttons flag (0x00 or 0x01)
+
+### Command Line Options
+
+| Option | Short | Default | Description |
+|--------|-------|---------|-------------|
+| `--output` | `-o` | `replays/` | Output directory for replay files |
+| `--poll` | `-p` | `30.0` | Poll interval in seconds |
+| `--duration` | `-d` | `0` | Capture duration (0 = until match end) |
+| `--workers` | `-w` | `30` | Max concurrent connections |
+| `--once` | `-1` | - | Run once and exit |
+| `--only-cn` | | - | Only spectate games where both players' country is 'cn' |
+
+### Environment Variables
+
+| Variable | Description |
+|----------|-------------|
+| `REPLAY_DEBUG` | Enable debug logging to `../logs/replay_service.log` |
+
+## Output and verification
+
+A typical output path is
+`replays/260310_Host(cn)-Client(jp)/260310_104522_Host(remilia)-Client(yuyuko).rep`.
+The service writes logs to the `logs` directory next to the project directory.
+Set `REPLAY_DEBUG=1` for debug messages.
+
+Run `python -m unittest -v` from the repository root. Tests use synthetic UDP
+packets and temporary files. They require no game installation or live server.
+
+## Spectator protocol
+
+Numbers are little-endian unless stated otherwise. Packet tags and file offsets
+below are hexadecimal. Network addresses use IPv4 with a big-endian port.
+
+1. Send `01` (HELLO), two identical 16-byte target addresses and four zero
+   bytes. Wait for the single byte `03` (OLLEH).
+2. Send a 65-byte INIT_REQUEST with tag `05`, a 16-byte game ID, four zero
+   bytes, a 16-bit length of 40 and 42 zero bytes. Try the listing's game ID
+   first when available. INIT_SUCCESS (`06`) is 81 bytes. The two 32-byte
+   profile fields begin at decimal offsets 13 and 45. The final four bytes
+   hold the SWR flag. Names are NUL-terminated and decoded using UTF-8, GBK
+   or CP932, preferring a match with the listing.
+3. Every 500 ms send CHAIN (`04` and a 32-bit leaf count of 4) and
+   GAME_REPLAY_REQUEST (`0E 0B`, 32-bit word position, 8-bit match ID).
+   Both position and ID start at zero. The live position tracks the largest
+   accepted position carrying inputs. For gaps, request twice the number of
+   contiguous frames from the beginning, at most once per 100 ms.
+4. GAME_MATCH (`0D 04`) supplies host then client. Each block contains
+   character, skin, deck ID and card count (one byte each), 20 unsigned
+   16-bit cards and a simultaneous-input restriction flag. Stage and music
+   are one byte each, followed by a 32-bit seed and one-byte match ID.
+   One optional trailing byte is accepted. Only characters 0 through 19
+   and full decks are supported. Changes to deck IDs alone can reflect score
+   updates. Other configuration changes start a new capture even if the ID repeats.
+
+### GAME_REPLAY
+
+`0D 09` is followed by a one-byte compressed length and exactly one complete
+zlib stream. The decoder limits output to 256 bytes and rejects trailing data.
+The decoded layout is
+
+```text
+position:u32  announced_end:u32  match_id:u8  word_count:u8  inputs:u16[word_count]
 ```
 
-**Note on offsets:** The player data blocks are at:
-- Host (1P): 0x0E - 0x3D
-- Client (2P): 0x3E - 0x6D
+The count must be even, at most 100 and no larger than the position. There is
+no second count byte. Positions and ends are measured in 16-bit words, capped
+at 892800 words (two hours at 62 fps). Each pair arrives **client then host**,
+newest first. Pair index `i`, starting at zero, belongs to one-based frame
+`(position + 1) // 2 - i`. Packets for other matches are ignored.
 
-### Input Data (after header, offset 0x7D+)
+A nonzero announced end starts finalization. The target includes the packet
+position and can grow as later packets arrive. Empty end markers are valid.
+After coverage becomes complete, the recorder normally waits one second for
+extensions. A switch, quit or duration limit can finish an already complete
+capture earlier. Duplicate inputs must agree. The recorder stops after 20 s
+without a match or 10 s without new frames or a larger end.
 
-Each frame consists of two 16-bit input words (little-endian):
-- First word: Host (1P) player input
-- Second word: Client (2P) player input
+## Replay file layout
 
-**Input bit flags during battle:**
-| Bit | Binary | Hex | Button |
-|-----|--------|-----|--------|
-| 0 | 0b00000000 0b00000001 | 0x0001 | A+B |
-| 1 | 0b00000000 0b00000010 | 0x0002 | B+C |
-| 8 | 0b00000001 0b00000000 | 0x0100 | Up |
-| 9 | 0b00000010 0b00000000 | 0x0200 | Down |
-| 10 | 0b00000100 0b00000000 | 0x0400 | Left |
-| 11 | 0b00001000 0b00000000 | 0x0800 | Right |
-| 12 | 0b00010000 0b00000000 | 0x1000 | A |
-| 13 | 0b00100000 0b00000000 | 0x2000 | B |
-| 14 | 0b01000000 0b00000000 | 0x4000 | C |
-| 15 | 0b10000000 0b00000000 | 0x8000 | Dash |
+| Offset | Bytes | Contents |
+|---|---:|---|
+| 0x00 | 14 | `D2 00 00 00 00 00 03 09 06 00 00 01 03 00` |
+| 0x0E | 49 | Host player block |
+| 0x3F | 49 | Client player block |
+| 0x70 | 1 | Constant `03` |
+| 0x71 | 2 | Stage, music |
+| 0x73 | 4 | Random seed |
+| 0x77 | 4 | Input word count, twice the number of frames |
+| 0x7B | 4 per frame | **Host then client**, oldest first, unsigned 16-bit each |
+
+Each player block contains character and skin (one byte each), a 32-bit card
+count of 20, 40 bytes of cards, side (0 host, 1 client), a zero byte and
+the simultaneous-input restriction flag normalized to 0 or 1. The network
+deck ID is omitted.
+
+For example, receiving position 4 with inputs `22, 21` followed by position 2
+with inputs `12, 11` produces four words in file order `11, 12, 21, 22`.
 
 ### Character IDs
 
@@ -158,108 +193,6 @@ Each frame consists of two 16-bit input words (little-endian):
 | 0x20 | Underground Geyser Center Entrance |
 | 0x21 | Underground Geyser Center Passage |
 | 0x22 | Fusion Reactor Core |
-
-## Installation
-
-```bash
-# Clone or download the script
-git clone git@github.com:lzusa/th123-replay-recorder.git
-cd th123-replay-recorder
-
-# No additional dependencies required (uses only Python standard library)
-```
-
-## Usage
-
-### Basic Usage
-
-```bash
-# Run continuously, recording all spectatable games
-python replay_recorder.py
-
-# Run once and exit
-python replay_recorder.py --once
-
-# Specify output directory
-python replay_recorder.py --output /path/to/replays
-
-# Adjust poll interval (seconds between server checks)
-python replay_recorder.py --poll 60
-
-# Limit concurrent connections
-python replay_recorder.py --workers 5
-```
-
-### Command Line Options
-
-| Option | Short | Default | Description |
-|--------|-------|---------|-------------|
-| `--output` | `-o` | `replays/` | Output directory for replay files |
-| `--poll` | `-p` | `30.0` | Poll interval in seconds |
-| `--duration` | `-d` | `0` | Capture duration (0 = until match end) |
-| `--workers` | `-w` | `10` | Max concurrent connections |
-| `--once` | `-1` | - | Run once and exit |
-| `--only-cn` | | - | Only spectate games where both players' country is 'cn' |
-
-### Environment Variables
-
-| Variable | Description |
-|----------|-------------|
-| `REPLAY_DEBUG` | Enable debug logging to `logs/replay_service.log` |
-
-## Output Structure
-
-```
-replays/
-├── recorded_games.txt      # List of recorded game sessions
-├── replay_service.log      # Service log (if REPLAY_DEBUG set)
-└── {host}-{client}_{ip}_{port}/
-    ├── 260310_104522_Player1(remilia)-Player2(yuyuko).rep
-    ├── 260310_104855_Player1(remilia)-Player2(yuyuko).rep
-    └── ...
-```
-
-## How It Works
-
-1. **Discovery**: Fetches the list of active games from `https://konni.delthas.fr/games`
-2. **Filtering**: Selects only spectatable games that have started
-3. **Connection**: Performs UDP hole punching to connect as a spectator
-4. **Handshake**: Sends INIT_REQUEST and receives INIT_SUCCESS
-5. **Recording**: 
-   - Sends GAME_REPLAY_REQUEST every 3 frames (~50ms)
-    - When gaps are detected, the spectator will send targeted "missing frame" requests to backfill.
-        - By default the code will send a small burst of repeat requests for the earliest missing pair-frame to accelerate recovery (configurable via the `miss_multiplier` parameter passed to `capture_replay()`, default 10).
-        - This aggressive behavior is limited to a burst per main loop iteration to avoid indefinitely flooding the network; adjust `miss_multiplier` or disable the feature if you observe increased packet loss or latency.
-   - Receives GAME_REPLAY packets with compressed input data
-   - Decompresses zlib data and extracts frame inputs
-6. **Saving**: Writes captured data to `.rep` files in the official format
-7. **Multi-match**: Automatically detects match switches and records multiple matches per session
-
-## Technical Details
-
-### Replay Data Compression
-
-GAME_REPLAY packets contain zlib-compressed data:
-```
-replay_data = frame_id(4) + end_frame_id(4) + match_id(1) +
-              game_inputs_count(1) + [replay_inputs_count(1)] + replay_inputs(...)
-```
-
-Each `replay_input` is 4 bytes:
-- 2 bytes: Client input (uint16 LE)
-- 2 bytes: Host input (uint16 LE)
-
-### Spectator Protocol Flow
-
-```
-Spectator -> Host: HELLO
-Host -> Spectator: OLLEH
-Spectator -> Host: INIT_REQUEST (game_id, spectate_request=0x00)
-Host -> Spectator: INIT_SUCCESS (spectate_info, player_names)
-Spectator -> Host: GAME_REPLAY_REQUEST (frame_id, match_id) [every 3 frames]
-Host -> Spectator: GAME_REPLAY (compressed inputs)
-Host -> Spectator: GAME_MATCH (match config when new match starts)
-```
 
 ## References
 

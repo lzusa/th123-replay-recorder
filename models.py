@@ -114,33 +114,12 @@ class ReplayData:
     ended: bool = False
     end_frame: int = 0
     debug_stop_reason: str = ""
-    debug_session_signals: int = 0
-    debug_match_packets: int = 0
-    debug_replay_packets: int = 0
-    debug_match_parse_failures: int = 0
-    debug_replay_parse_failures: int = 0
-    debug_replay_bad_packets: int = 0
-    debug_last_replay_frame: int = 0
-    debug_last_requested_frame: int = 0
-    debug_last_match_id: int = 0
-    debug_init_spectate_info: int = 0
-    debug_init_host_name: str = ""
-    debug_init_client_name: str = ""
-    debug_init_swr_disabled: int = 0
-    debug_init_game_id: str = ""
 
 
 def normalize_frame_inputs(frames: List[FrameInput]) -> List[FrameInput]:
-    """Normalize frames by dropping invalid IDs, deduplicating, and sorting by frame_id."""
-    dedup: Dict[int, FrameInput] = {}
+    """Keep identical repeats and reject conflicting retransmissions."""
+    dedup = {}
     for frame in frames:
-        frame_id = int(frame.frame_id)
-        if frame_id <= 0:
-            continue
-        dedup[frame_id] = FrameInput(
-            frame_id=frame_id,
-            client_input=int(frame.client_input) & 0xFFFF,
-            host_input=int(frame.host_input) & 0xFFFF,
-        )
-
-    return [dedup[frame_id] for frame_id in sorted(dedup.keys())]
+        if frame.frame_id <= 0 or dedup.setdefault(frame.frame_id, frame) != frame:
+            raise ValueError("Invalid or conflicting replay frame")
+    return [dedup[key] for key in sorted(dedup)]

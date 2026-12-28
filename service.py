@@ -78,10 +78,11 @@ def process_single_game(game_info: Dict[str, Any], output_dir: str, duration: fl
     session_dir = build_session_dir(game_info, output_dir, real_host_name, real_client_name)
     capture_duration = None if duration <= 0 else duration
     saved_count = count_today_replays(session_dir)
+    initial_count = saved_count
     os.makedirs(session_dir, exist_ok=True)
     stats.update_game_saved_count(ip_port, saved_count)
 
-    def persist_replay(replay: ReplayData, is_partial: bool = False) -> bool:
+    def persist_replay(replay: ReplayData) -> bool:
         nonlocal saved_count
 
         if not replay.frames:
@@ -93,9 +94,8 @@ def process_single_game(game_info: Dict[str, Any], output_dir: str, duration: fl
             saved_count += 1
             stats.update(recorded=stats.recorded + 1)
             stats.update_game_saved_count(ip_port, saved_count)
-            replay_kind = "partial replay" if is_partial else "replay"
             logger.info(
-                f"[{ip_port}] Saved {replay_kind} #{saved_count}: {filepath} "
+                f"[{ip_port}] Saved replay #{saved_count}: {filepath} "
                 f"({len(replay.frames)} frames, reason={replay.debug_stop_reason})"
             )
             return True
@@ -105,51 +105,17 @@ def process_single_game(game_info: Dict[str, Any], output_dir: str, duration: fl
         return False
 
     try:
-        replay_saved_for_current_capture = False
         while True:
-            logger.info(f"[{ip_port}] Capturing match (timeout={duration}s)...")
             stats.set_game_status(ip_port, "capturing...")
-            client.replay_data = ReplayData()
-            replay_saved_for_current_capture = False
-
-            replay = client.capture_replay(
-                duration=capture_duration,
-                stop_on_match_end=True,
-                stop_immediately_on_match_end=False,
-                stop_on_match_switch=True,
-                stop_on_match_quiet=False,
-                match_quiet_timeout=2.5,
-                idle_timeout_after_end=5.0,
-                idle_timeout_no_data=30.0,
-                stop_on_no_progress=True,
-                no_progress_timeout=15.0,
-                stop_when_never_readable=True,
-                never_readable_timeout=20.0,
-                stop_on_empty_replay_marker=False,
-                # 启用严格模式：声明数量与解析数量不一致视为坏包
-                strict_replay_validation=True,
-            )
-
-            if replay.frames:
-                replay_saved_for_current_capture = persist_replay(replay)
+            replay = client.capture_replay(duration=capture_duration)
+            if replay.ended:
+                persist_replay(replay)
             else:
-                logger.warning(f"[{ip_port}] Match capture returned 0 frames (reason={replay.debug_stop_reason})")
-
-            if replay.debug_stop_reason == "match_switch":
-                logger.info(f"[{ip_port}] Match ended, waiting for next match...")
-                stats.set_game_status(ip_port, "waiting next match...")
-                continue
-
-            logger.info(f"[{ip_port}] Session ended: reason={replay.debug_stop_reason}")
-            break
+                logger.warning(f"[{ip_port}] Discarded incomplete replay ({replay.debug_stop_reason})")
+            if replay.debug_stop_reason != "match_switch":
+                break
 
     except Exception as e:
-        if not replay_saved_for_current_capture and client.replay_data.frames:
-            logger.info(
-                f"[{ip_port}] Capture failed after receiving frames, attempting to save partial replay "
-                f"(reason={client.replay_data.debug_stop_reason or 'exception'})"
-            )
-            replay_saved_for_current_capture = persist_replay(client.replay_data, is_partial=True)
         log_error(
             f"Unexpected error during capture for {ip_port}",
             e,
@@ -164,7 +130,7 @@ def process_single_game(game_info: Dict[str, Any], output_dir: str, duration: fl
         client.close()
         stats.remove_game(ip_port)
 
-    if saved_count > 0:
+    if saved_count > initial_count:
         return "recorded"
     stats.update(errors=stats.errors + 1)
     return "error"
@@ -238,18 +204,18 @@ class ReplayService:
                     continue
                 logger.info(f"Submitting game for capture: {game_id}")
                 future = self.executor.submit(process_single_game, game, self.output_dir, self.capture_duration)
-                future.add_done_callback(lambda future_obj, gid=game_id: self._game_capture_callback(gid, future_obj))
                 self.active_futures[game_id] = future
                 submitted_count += 1
+            # A finished future can invoke its callback synchronously.
+            future.add_done_callback(lambda future_obj, gid=game_id: self._game_capture_callback(gid, future_obj))
 
         logger.info(f"Submitted {submitted_count} new games, currently processing {len(self.active_futures)} total")
         return submitted_count
 
     def run_once(self):
-        self.poll_and_submit_new_games()
-        while self.active_futures:
-            time.sleep(1.0)
-            print_status_display()
+        with ThreadPoolExecutor(max_workers=self.max_workers) as executor:
+            self.executor = executor
+            self.poll_and_submit_new_games()
 
     def run(self):
         self.running = True
