@@ -83,8 +83,8 @@ def build_session_dir(
 ) -> str:
     host_name = sanitize_name(real_host_name or game_info.get("host_name", "host"), "host")
     client_name = sanitize_name(real_client_name or game_info.get("client_name", "client"), "client")
-    host_country = game_info.get("host_country", "")
-    client_country = game_info.get("client_country", "")
+    host_country = sanitize_name(game_info.get("host_country"), "")
+    client_country = sanitize_name(game_info.get("client_country"), "")
     date_str = datetime.now().strftime("%y%m%d")
     dir_name = f"{date_str}_{host_name}({host_country})-{client_name}({client_country})"
     return os.path.join(output_dir, dir_name)

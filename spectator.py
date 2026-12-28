@@ -1,181 +1,202 @@
+"""Standalone controller for the unmodified SokuLobbies Linux data plane."""
+import ipaddress
+import os
+from contextlib import closing, contextmanager
+from pathlib import Path
+import select
 import socket
+import struct
+import subprocess
+import sys
+import tempfile
 import time
 
 from constants import CHARACTERS, SPECTATE_GAME_ID_CANDIDATES
-from logging_config import log_error
-from models import FrameInput, ReplayData, stats
-from protocol import TouhouProtocol as Protocol
+from logging_config import logger
+from models import MatchData, PlayerData, ReplayData, stats
+from protocol import TouhouProtocol
+from replay_io import build_replay_filename, build_session_dir
+
+NATIVE = Path(__file__).resolve().parent / "native"
+CORE = NATIVE / "SokuSpectatorCore"
+# The upstream archive imports its adjacent spectator_archive module by name.
+sys.path.insert(0, str(NATIVE))
+from spectator_replay_archive import ReplayArchive
+sys.path.pop(0)
 
 
-class Capture:
-    """Track the live position in words and contiguous coverage in frame pairs."""
-
-    def __init__(self, match, key=None):
-        self.match = match
-        self.key = key
-        self.frames = {}
-        self.frontier = self.position = self.end = 0
-        self.ready_since = None
-        self.updated = time.monotonic()
-
-    def ingest(self, packet, now):
-        if packet["match_id"] != self.match.match_id:
-            return
-        previous = len(self.frames), self.end
-        position = packet["frame_id"]
-        if packet["inputs"]:
-            self.position = max(self.position, position)
-        for item in packet["inputs"]:
-            frame = FrameInput(item["frame"], item["client"], item["host"])
-            if self.frames.setdefault(frame.frame_id, frame) != frame:
-                raise ValueError("conflicting replay input")
-        while self.frontier + 1 in self.frames:
-            self.frontier += 1
-        if packet["end_frame_id"] or self.end:
-            target = (max(position, packet["end_frame_id"]) + 1) // 2
-            if target > self.end:
-                self.end = target
-                self.ready_since = None
-        if self.end and self.frontier >= self.end and self.ready_since is None:
-            self.ready_since = now
-        if previous != (len(self.frames), self.end):
-            self.updated = now
-
-    def finish(self, reason):
-        replay = ReplayData(match_data=self.match, end_frame=self.end, debug_stop_reason=reason)
-        if self.ready_since is not None and reason != "conflict":
-            replay.frames = [self.frames[i] for i in range(1, self.end + 1)]
-            replay.ended = True
-        return replay
+def build_core():
+    source = NATIVE / "main.cpp"
+    if CORE.exists() and CORE.stat().st_mtime_ns >= source.stat().st_mtime_ns:
+        return
+    with tempfile.TemporaryDirectory(dir=NATIVE) as work:
+        binary = Path(work) / CORE.name
+        subprocess.run(["g++", "-std=c++17", "-O2", str(source), "-lz", "-o", str(binary)],
+                       check=True)
+        os.replace(binary, CORE)
 
 
-class SpectatorClient:
-    def __init__(self, host, port, game_info):
-        self.host, self.port = host, port
-        self.ip_port = f"{host}:{port}"
-        self.game_info = game_info
-        self.sock = self.init_success_info = self.pending_match = None
+def endpoint(value):
+    host, port = value.rsplit(":", 1)
+    addr = ipaddress.ip_address(host.strip("[]"))
+    return struct.pack("<B16sH", addr.version, addr.packed, int(port))
 
-    def _receive_packet(self, timeout=0.05):
-        self.sock.settimeout(timeout)
-        try:
-            return self.sock.recv(4096)
-        except socket.timeout:
-            return None
 
-    def connect(self):
-        try:
-            self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            self.sock.connect((self.host, self.port))
-            hello = Protocol.create_hello(self.host, self.port)
-            for _ in range(35):
-                self.sock.send(hello)
-                if self._receive_packet(0.128) == b"\x03":
-                    break
-            else:
-                return False
+def rpc(path, payload):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as client:
+        client.settimeout(2)
+        client.connect(str(path))
+        client.sendall(payload)
+        reply = client.recv(131072)
+        if not reply or reply[0]:
+            raise RuntimeError(reply[1:].decode(errors="replace") or "core disconnected")
+        return reply
 
-            candidates = list(SPECTATE_GAME_ID_CANDIDATES)
+
+@contextmanager
+def core_process(work, args):
+    control, replay = work / "control", work / "replay"
+    command = [str(CORE), "--ipc", str(control), "--replay-ipc", str(replay),
+               "--public-ip", args.public_ip, "--bind", args.bind,
+               "--first-port", str(args.first_port), "--last-port", str(args.last_port)]
+    if args.allow_private_targets:
+        command.append("--allow-private-targets")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as events:
+        events.bind(str(replay))
+        events.setblocking(False)
+        with subprocess.Popen(command, stdout=subprocess.DEVNULL) as process:
             try:
-                hint = bytes.fromhex(str(self.game_info.get("game_id", "")))
-                if len(hint) == 16:
-                    candidates.insert(0, hint)
-            except ValueError:
-                pass
-            for game_id in dict.fromkeys(candidates):
-                request = Protocol.create_init_request_spectate(game_id)
-                deadline = time.monotonic() + 3
-                while time.monotonic() < deadline:
-                    self.sock.send(request)
-                    data = self._receive_packet(0.128)
-                    if not data:
-                        continue
-                    if data[0] == 7:
-                        if data == b"\x07\x01\0\0\0":
-                            time.sleep(1)
-                            continue
+                deadline = time.monotonic() + 5
+                while True:
+                    try:
+                        rpc(control, b"\x02")
                         break
-                    info = Protocol.parse_init_success(
-                        data, self.game_info.get("host_name"), self.game_info.get("client_name"))
-                    if info:
-                        self.init_success_info = info
-                        return True
-            return False
-        except OSError as exc:
-            log_error(f"Connection to {self.ip_port}", exc, self.game_info)
-            return False
+                    except (FileNotFoundError, ConnectionRefusedError):
+                        if process.poll() is not None or time.monotonic() > deadline:
+                            raise RuntimeError("spectator core failed to start")
+                        time.sleep(.02)
+                trusted = b"".join(endpoint(ip + ":1") for ip in args.trusted_ip)
+                relay = endpoint(args.map_relay) if args.map_relay else b""
+                rpc(control, bytes([3, len(args.trusted_ip)]) + trusted + bytes([bool(relay)]) + relay)
+                yield control, events
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+                    try:
+                        process.wait(3)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
 
-    def capture_replay(self, duration=60.0):
-        start = time.monotonic()
-        next_poll = next_fill = next_status = 0
-        capture = self.pending_match
-        self.pending_match = None
-        while True:
-            now = time.monotonic()
-            if capture and capture.ready_since is not None and now - capture.ready_since >= 1:
-                return capture.finish("complete")
-            if duration is not None and now - start >= duration:
-                reason = "duration"
-                break
-            if now >= (capture.updated + 10 if capture else start + 20):
-                reason = "idle"
-                break
 
-            mid = capture.match.match_id if capture else 0
-            if now >= next_poll:
-                self.sock.send(Protocol.create_chain())
-                self.sock.send(Protocol.create_spectate_replay_request(
-                    mid, capture.position if capture else 0))
-                next_poll = now + 0.5
-            if capture and now >= next_fill:
-                frontier = 2 * capture.frontier
-                if frontier < max(capture.position, 2 * capture.end):
-                    self.sock.send(Protocol.create_spectate_replay_request(mid, frontier))
-                    next_fill = now + 0.1
-            if capture and now >= next_status:
-                stats.update_game_capture(self.ip_port, mid, len(capture.frames),
-                                          CHARACTERS[capture.match.host.character_id],
-                                          CHARACTERS[capture.match.client.character_id])
-                next_status = now + 1
+class RecorderArchive(ReplayArchive):
+    """Use the lobby parser, settlement and serializer, with loose .rep storage."""
 
-            data = self._receive_packet()
-            if data == b"\x0b":
-                reason = "quit"
-                break
-            if not data or data[0] != 13:
-                continue
-            packet = Protocol.parse_host_game(data[1:])
-            if packet and packet["type"] == "GAME_MATCH" and not packet["data"]:
-                # Do not attach inputs from an unsupported configuration to the previous match.
-                if capture:
-                    return capture.finish("invalid_match")
-                continue
-            if not packet or not packet.get("data"):
-                continue
-            if packet["type"] == "GAME_MATCH":
-                # Ignore the two deck ID bytes carrying mutable scores.
-                key = data[:4] + data[5:49] + data[50:]
-                if capture and key == capture.key:
-                    continue
-                incoming = Capture(packet["data"], key)
-                if capture:
-                    self.pending_match = incoming
-                    return capture.finish("match_switch")
-                capture = incoming
-                next_poll = 0
-            elif capture and packet["type"] == "GAME_REPLAY":
-                try:
-                    capture.ingest(packet["data"], now)
-                except ValueError:
-                    return capture.finish("conflict")
+    def __init__(self, work, game, output):
+        super().__init__(work, 0)
+        self.game, self.output = game, output
+        self.host = self.client = None
+        self.saved = 0
 
-        return capture.finish(reason) if capture else ReplayData(debug_stop_reason=reason)
+    def add_member(self, identity, write):
+        header = self.captures[identity].header
+        replay = ReplayData(match_data=MatchData(
+            host=PlayerData(character_id=header[14]), client=PlayerData(character_id=header[63])))
+        folder = Path(build_session_dir(self.game, self.output, self.host, self.client))
+        folder.mkdir(parents=True, exist_ok=True)
+        name = build_replay_filename(replay, self.game, self.host, self.client)
+        with tempfile.TemporaryDirectory(dir=folder) as tmp:
+            pending = Path(tmp) / "capture.tmp"
+            with pending.open("wb") as out:
+                write(out)
+                size = out.tell()
+            target = folder / name
+            # Two sessions can finish in the same second with identical names.
+            with stats.lock:
+                if target.exists():
+                    target = target.with_name(f"{target.stem}_{identity.hex()}.rep")
+                os.replace(pending, target)
+        self.saved += 1
+        with stats.lock:
+            stats.recorded += 1
+        stats.update_game_saved_count(self.game["ip"], self.saved)
+        logger.info("Saved %s", target)
+        return size
 
-    def close(self):
-        if self.sock:
+    def drain(self, events):
+        for _ in range(256):
             try:
-                self.sock.send(b"\x0b")
-            except OSError:
-                pass
-            self.sock.close()
-            self.sock = None
+                message = events.recv(4096)
+            except BlockingIOError:
+                break
+            try:
+                self.ingest(message, time.monotonic())
+            except ValueError as exc:
+                logger.warning("Rejected archive packet for %s: %s", self.game["ip"], exc)
+        self.settle(time.monotonic())
+
+
+# status header for exactly one session, before the variable-length INIT_SUCCESS
+STATUS = struct.Struct("<BHQHBBBHHIBQH")
+
+
+def run_session(game, args, stopped):
+    # Each worker owns its control snapshot and UDP sockets. The kernel reserves
+    # three available listener ports in the shared range for each session.
+    targets = list(dict.fromkeys([game["ip"], *game.get("candidates", [])]))[:6]
+    addresses = b"".join(endpoint(target) for target in targets)
+    try:
+        hint = bytes.fromhex(str(game.get("game_id") or ""))
+    except ValueError:
+        hint = b""
+    guids = [hint] if len(hint) == 16 else list(SPECTATE_GAME_ID_CANDIDATES)
+    with tempfile.TemporaryDirectory(prefix="th123-") as tmp:
+        work = Path(tmp)
+        archive = RecorderArchive(work, game, args.output)
+        with closing(archive.db), core_process(work, args) as (control, events):
+            start = time.monotonic()
+            connected = verified = False
+            while guids and not stopped.is_set():
+                guid = guids.pop(0)
+                snapshot = struct.pack("<BHQB16sB", 1, 1, 1, 1, guid, len(targets)) + addresses
+                next_sync = 0
+                while not stopped.is_set():
+                    now = time.monotonic()
+                    if args.duration > 0 and now - start >= args.duration:
+                        guids.clear()
+                        break
+                    if now >= next_sync:
+                        status = rpc(control, snapshot)
+                        (_, count, _, port, flags, host, client, _, _, position,
+                         match_id, _, length) = STATUS.unpack_from(status)
+                        if count != 1:
+                            raise RuntimeError("missing native session")
+                        if flags & 4 and not connected:
+                            success = status[STATUS.size:STATUS.size + length]
+                            info = TouhouProtocol.parse_init_success(
+                                success, game.get("host_name"), game.get("client_name"))
+                            archive.host, archive.client = info["host_name"], info["client_name"]
+                            connected = True
+                            guids.clear()
+                        if flags & 1:
+                            if not verified:
+                                print(f'{game["ip"]} -> {args.public_ip}:{port} GUID {guid.hex()}', flush=True)
+                                verified = True
+                            children = status[STATUS.size + length + 19]
+                            stats.set_game_status(game["ip"], f"UDP {port} ({children} viewers)")
+                            stats.update_game_capture(game["ip"], match_id, (position + 1) // 2,
+                                                      CHARACTERS.get(host, ""), CHARACTERS.get(client, ""))
+                        if flags & 2:
+                            break
+                        next_sync = now + .5
+                    select.select([events], [], [], .05)
+                    archive.drain(events)
+                archive.drain(events)
+                if archive.saved or archive.captures:
+                    guids.clear()
+            rpc(control, b"\x01\0\0")
+            archive.drain(events)
+            # Allow the same one-second settlement even after a final QUIT.
+            while any(c.ready_since is not None for c in archive.captures.values()):
+                time.sleep(.05)
+                archive.settle(time.monotonic())
+            return archive.saved

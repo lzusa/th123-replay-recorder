@@ -3,161 +3,41 @@ import signal
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Dict, List
-
-from constants import DEFAULT_OUTPUT_DIR
 from display import print_status_display
 from logging_config import log_error, logger
-from models import ActiveGameInfo, ReplayData, stats
-from replay_io import (
-    build_replay_filename,
-    build_session_dir,
-    count_today_replays,
-    fetch_games,
-    save_replay_simple,
-)
-from spectator import SpectatorClient
+from models import ActiveGameInfo, stats
+from replay_io import fetch_games
+from spectator import build_core, run_session
 
 
-def process_single_game(game_info: Dict[str, Any], output_dir: str, duration: float) -> str:
-    ip_port = game_info.get("ip", "")
-    if ":" not in ip_port:
-        log_error("Invalid IP:port format", ValueError(f"Missing colon in IP:port: {ip_port}"), {"ip_port": ip_port})
-        return "error"
-
-    host, port_str = ip_port.rsplit(":", 1)
+def process_single_game(game, args, stopped):
+    address = game["ip"]
+    stats.set_game_info(address, ActiveGameInfo(
+        ip=address, host_name=game.get("host_name") or "?",
+        client_name=game.get("client_name") or "?", status="connecting..."))
     try:
-        port = int(port_str)
-    except ValueError as e:
-        log_error("Invalid port number", e, {"port_str": port_str, "ip_port": ip_port})
-        return "error"
-
-    logger.info(f"[{ip_port}] Connecting...")
-    host_char_api = game_info.get("host_character", "")
-    client_char_api = game_info.get("client_character", "")
-    stats.set_game_info(
-        ip_port,
-        ActiveGameInfo(
-            ip=ip_port,
-            host_name=game_info.get("host_name", "?"),
-            client_name=game_info.get("client_name", "?"),
-            host_char=host_char_api if host_char_api else "",
-            client_char=client_char_api if client_char_api else "",
-            status="connecting...",
-        ),
-    )
-    client = SpectatorClient(host, port, game_info)
-
-    logger.info(f"[{ip_port}] Attempting handshake...")
-    if not client.connect():
-        logger.warning(f"[{ip_port}] Failed to connect")
-        client.close()
-        stats.update(errors=stats.errors + 1)
-        stats.remove_game(ip_port)
-        return "error"
-
-    real_host_name = None
-    real_client_name = None
-    if client.init_success_info:
-        real_host_name = client.init_success_info.get("host_name")
-        real_client_name = client.init_success_info.get("client_name")
-        if real_host_name or real_client_name:
-            logger.info(f"[{ip_port}] Using real names from packet: host='{real_host_name}', client='{real_client_name}'")
-            stats.set_game_info(
-                ip_port,
-                ActiveGameInfo(
-                    ip=ip_port,
-                    host_name=real_host_name or game_info.get("host_name", "?"),
-                    client_name=real_client_name or game_info.get("client_name", "?"),
-                    host_char=host_char_api if host_char_api else "",
-                    client_char=client_char_api if client_char_api else "",
-                    status="connected",
-                ),
-            )
-
-    session_dir = build_session_dir(game_info, output_dir, real_host_name, real_client_name)
-    capture_duration = None if duration <= 0 else duration
-    saved_count = count_today_replays(session_dir)
-    initial_count = saved_count
-    os.makedirs(session_dir, exist_ok=True)
-    stats.update_game_saved_count(ip_port, saved_count)
-
-    def persist_replay(replay: ReplayData) -> bool:
-        nonlocal saved_count
-
-        if not replay.frames:
-            return False
-
-        filename = build_replay_filename(replay, game_info, real_host_name, real_client_name)
-        filepath = os.path.join(session_dir, filename)
-        if save_replay_simple(replay, filepath):
-            saved_count += 1
-            stats.update(recorded=stats.recorded + 1)
-            stats.update_game_saved_count(ip_port, saved_count)
-            logger.info(
-                f"[{ip_port}] Saved replay #{saved_count}: {filepath} "
-                f"({len(replay.frames)} frames, reason={replay.debug_stop_reason})"
-            )
-            return True
-
-        logger.error(f"[{ip_port}] Failed to save replay to {filepath}")
-        stats.update(errors=stats.errors + 1)
-        return False
-
-    try:
-        while True:
-            stats.set_game_status(ip_port, "capturing...")
-            replay = client.capture_replay(duration=capture_duration)
-            if replay.ended:
-                persist_replay(replay)
-            else:
-                logger.warning(f"[{ip_port}] Discarded incomplete replay ({replay.debug_stop_reason})")
-            if replay.debug_stop_reason != "match_switch":
-                break
-
-    except Exception as e:
-        log_error(
-            f"Unexpected error during capture for {ip_port}",
-            e,
-            {
-                "game_info": game_info,
-                "session_dir": session_dir,
-                "saved_count": saved_count,
-            },
-        )
-        stats.update(errors=stats.errors + 1)
+        return run_session(game, args, stopped)
     finally:
-        client.close()
-        stats.remove_game(ip_port)
-
-    if saved_count > initial_count:
-        return "recorded"
-    stats.update(errors=stats.errors + 1)
-    return "error"
+        stats.remove_game(address)
 
 
 class ReplayService:
-    """Replay recording service with continuous polling and dynamic game discovery"""
-
-    def __init__(
-        self,
-        output_dir: str = DEFAULT_OUTPUT_DIR,
-        poll_interval: float = 30.0,
-        capture_duration: float = 120.0,
-        max_workers: int = 30,
-        only_cn: bool = False,
-    ):
-        self.output_dir = output_dir
-        self.poll_interval = poll_interval
-        self.capture_duration = capture_duration
-        self.max_workers = max_workers
-        self.only_cn = bool(only_cn)
+    def __init__(self, args):
+        self.args = args
+        self.stopped = threading.Event()
+        self.output_dir = args.output
+        self.poll_interval = args.poll
+        self.capture_duration = args.duration
+        self.max_workers = args.workers
+        self.only_cn = args.only_cn
         self.running = False
         self.active_futures = {}
         self.executor = None
         self.lock = threading.Lock()
 
-    def get_spectatable_games(self) -> List[Dict[str, Any]]:
+    def get_spectatable_games(self):
+        if self.args.target:
+            return [dict(ip=self.args.target, game_id=self.args.game_id, candidates=self.args.candidate)]
         games = fetch_games()
         spectatable = [game for game in games if game.get("spectatable") and game.get("started")]
         if self.only_cn:
@@ -177,6 +57,8 @@ class ReplayService:
             result = future.result()
             logger.info(f"Game completed: {game_id} -> {result}")
         except Exception as e:
+            with stats.lock:
+                stats.errors += 1
             log_error(f"Error processing game {game_id}", e, {"game_id": game_id})
             stats.update(errors=stats.errors + 1)
         finally:
@@ -203,7 +85,7 @@ class ReplayService:
                     logger.debug(f"Max workers reached ({self.max_workers}), skipping: {game_id}")
                     continue
                 logger.info(f"Submitting game for capture: {game_id}")
-                future = self.executor.submit(process_single_game, game, self.output_dir, self.capture_duration)
+                future = self.executor.submit(process_single_game, game, self.args, self.stopped)
                 self.active_futures[game_id] = future
                 submitted_count += 1
             # A finished future can invoke its callback synchronously.
@@ -269,17 +151,13 @@ class ReplayService:
         print("")
 
     def stop(self):
+        self.stopped.set()
         self.running = False
 
 
 def run_main(args):
-    service = ReplayService(
-        output_dir=args.output,
-        poll_interval=args.poll,
-        capture_duration=args.duration,
-        max_workers=args.workers,
-        only_cn=bool(getattr(args, "only_cn", False)),
-    )
+    build_core()
+    service = ReplayService(args)
 
     def signal_handler(_sig, _frame):
         service.stop()
@@ -291,5 +169,7 @@ def run_main(args):
         service.run_once()
         print_status_display()
         print("")
+        if stats.errors:
+            raise SystemExit(1)
     else:
         service.run()
